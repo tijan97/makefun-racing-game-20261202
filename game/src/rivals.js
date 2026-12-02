@@ -1,99 +1,121 @@
-// rivals.js — the AI field: each rival chases a point up the road, brakes for
-// corners it can see coming, and carries its own top speed, acceleration and
-// cornering so the cars play differently; light rubber-banding keeps the race close.
-'use strict';
+// Sunset Apex GP — the three AI rivals, and the autopilot.
+//
+// Each rival drives the same car model as the player but with its own
+// character: a top speed, an acceleration, a preferred line through the
+// corners and a habit of running wide now and then. They steer at a point
+// ahead on the centreline, lift for the corners they can see coming, and
+// rubber-band gently — a touch quicker when they fall behind the player,
+// a touch slower when they pull away — so the field stays close for a
+// whole race instead of spreading out. The autopilot below drives the
+// player's car the same way, which is how the staged screenshot scenes are
+// played out with nobody at the keyboard.
 
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+// The field, in grid order: Vex is the quickest and the wildest, Juno the
+// steady all-rounder, Moss the careful one who rarely puts a wheel wrong.
+const RIVAL_DEFS = [
+  { name: 'Vex', number: 23, color: '#8e44ad', dark: '#6c3483', topSpeed: 208, accel: 102, grip: 9.0, line: 18, mistake: 0.10 },
+  { name: 'Juno', number: 31, color: '#f1c40f', dark: '#b7950b', topSpeed: 201, accel: 97, grip: 9.0, line: -14, mistake: 0.05 },
+  { name: 'Moss', number: 12, color: '#1abc9c', dark: '#117864', topSpeed: 197, accel: 93, grip: 9.0, line: 6, mistake: 0.02 },
+];
 
-// Racing line: hug the inside of a corner. Offset from the centreline by curvature.
-function racingLineOffset(car, aheadDistance) {
-  const idx = car.trackIndex;
-  const ahead = trackPointAt(CENTRELINE.dist[idx] + aheadDistance);
-  const pts = CENTRELINE.points, n = pts.length;
-  const i = ahead.index;
-  const a = pts[(i - 4 + n) % n], b = pts[i], c = pts[(i + 4) % n];
-  const ang1 = Math.atan2(b[1] - a[1], b[0] - a[0]);
-  const ang2 = Math.atan2(c[1] - b[1], c[0] - b[0]);
-  let d = ang2 - ang1;
-  while (d > Math.PI) d -= 2 * Math.PI;
-  while (d < -Math.PI) d += 2 * Math.PI;
-  // Turning left (d > 0) means the inside is to the left: offset left is negative here.
-  return Math.max(-34, Math.min(34, -d * 260));
-}
+// The player's car: orange number 7, a touch of extra top speed to make
+// catching the field possible, starting from the back of the grid.
+const PLAYER_DEF = {
+  name: 'You', number: 7, color: '#e67e22', dark: '#a04000',
+  topSpeed: 205, accel: 110, grip: 9.0,
+};
 
-function makeRivalDriver(car, seed) {
-  const rng = mulberry32(seed);
-  return {
-    car,
-    jitter: rng() * 0.5 + 0.75,          // small permanent pace wobble per driver
-    aggression: 0.9 + rng() * 0.25,
-    drive(playerProgress, dt) {
-      const c = car;
-      const speed = carSpeed(c);
-      const lookahead = 70 + speed * 0.42;
-      const target = trackPointAt(CENTRELINE.dist[c.trackIndex] + lookahead);
-      const off = racingLineOffset(c, lookahead);
-      const nx = -Math.sin(target.angle), ny = Math.cos(target.angle);
-      const tx = target.x + nx * off, ty = target.y + ny * off;
-      const desired = Math.atan2(ty - c.y, tx - c.x);
-      let diff = desired - c.angle;
-      while (diff > Math.PI) diff -= 2 * Math.PI;
-      while (diff < -Math.PI) diff += 2 * Math.PI;
-      const steer = Math.max(-1, Math.min(1, diff * 2.4));
-
-      // Brake for the bend ahead: the sharper it is, the earlier the lift.
-      let cornerSpeed = c.topSpeed;
-      for (let d = 60; d <= 420; d += 60) {
-        const ahead = trackPointAt(CENTRELINE.dist[c.trackIndex] + d);
-        const curv = trackCurvatureAt(ahead.index);
-        cornerSpeed = Math.min(cornerSpeed, 540 - curv * 2600);
-      }
-      cornerSpeed = Math.max(150, cornerSpeed);
-
-      // Rubber-band: a rival far ahead eases off, one far behind finds a little extra.
-      const gap = playerProgress - c.totalProgress;
-      let band = 1;
-      if (gap > 500) band = 1.045;
-      else if (gap < -500) band = 0.965;
-      const targetSpeed = cornerSpeed * band * this.jitter;
-
-      const throttle = speed < targetSpeed * this.aggression ? 1 : 0;
-      const brake = speed > targetSpeed + 25 ? 1 : 0;
-      return { throttle, brake, steer, handbrake: false };
-    },
-  };
-}
-
-// The player's autopilot: same racing-line brain, used for screenshots and demos.
-function autopilotInput(car) {
-  const speed = carSpeed(car);
-  const lookahead = 70 + speed * 0.42;
-  const target = trackPointAt(CENTRELINE.dist[car.trackIndex] + lookahead);
-  const off = racingLineOffset(car, lookahead);
-  const nx = -Math.sin(target.angle), ny = Math.cos(target.angle);
-  const tx = target.x + nx * off, ty = target.y + ny * off;
-  const desired = Math.atan2(ty - car.y, tx - car.x);
-  let diff = desired - car.angle;
-  while (diff > Math.PI) diff -= 2 * Math.PI;
-  while (diff < -Math.PI) diff += 2 * Math.PI;
-  const steer = Math.max(-1, Math.min(1, diff * 2.4));
-  let cornerSpeed = car.topSpeed;
-  for (let d = 60; d <= 420; d += 60) {
-    const ahead = trackPointAt(CENTRELINE.dist[car.trackIndex] + d);
-    cornerSpeed = Math.min(cornerSpeed, 540 - trackCurvatureAt(ahead.index) * 2600);
+// Build the three rivals on the front grid slots, in their characters.
+function createRivalCars() {
+  const cars = [];
+  for (let i = 0; i < RIVAL_DEFS.length; i += 1) {
+    const def = RIVAL_DEFS[i];
+    const slot = trackGridSlot(i);
+    cars.push(createCar({
+      name: def.name, number: def.number, color: def.color, dark: def.dark,
+      topSpeed: def.topSpeed, accel: def.accel, grip: def.grip,
+      x: slot.x, y: slot.y, angle: slot.angle,
+    }));
+    cars[i].def = def;
+    cars[i].mistakeTimer = 0;
+    cars[i].wideSide = 1;
   }
-  cornerSpeed = Math.max(150, cornerSpeed);
-  return {
-    throttle: speed < cornerSpeed ? 1 : 0,
-    brake: speed > cornerSpeed + 25 ? 1 : 0,
-    steer, handbrake: false,
-  };
+  return cars;
+}
+
+// Build the player's car on the last grid slot.
+function createPlayerCar() {
+  const slot = trackGridSlot(3);
+  return createCar({
+    name: PLAYER_DEF.name, number: PLAYER_DEF.number, color: PLAYER_DEF.color,
+    dark: PLAYER_DEF.dark, topSpeed: PLAYER_DEF.topSpeed, accel: PLAYER_DEF.accel,
+    grip: PLAYER_DEF.grip, x: slot.x, y: slot.y, angle: slot.angle, isPlayer: true,
+  });
+}
+
+// How sharply the track bends `ahead` units in front of the car, as the
+// change in centreline direction there: a big number means lift early.
+function cornerAhead(car, ahead) {
+  const near = trackPointAt(car.progress + 60);
+  const far = trackPointAt(car.progress + ahead);
+  return Math.abs(angleDifference(near.angle, far.angle));
+}
+
+// One step of one rival. `playerTotal` is the player's total race distance
+// for the rubber band; `rng` is the race's seeded generator.
+function stepRival(car, dt, playerTotal, rng, events, clock) {
+  const def = car.def;
+  if (car.mistakeTimer > 0) {
+    car.mistakeTimer -= dt;
+  } else if (rng() < def.mistake * dt) {
+    car.mistakeTimer = 1.2;
+    car.wideSide = -car.wideSide;
+  }
+
+  // Aim at a point ahead on the racing line, widened while a mistake lasts.
+  const look = 95 + Math.abs(car.speed) * 0.85;
+  const wobble = Math.sin(clock * 0.7 + car.number) * 6;
+  const line = def.line + (car.mistakeTimer > 0 ? car.wideSide * 34 : 0) + wobble;
+  const target = trackPointAt(car.progress + look);
+  const tx = target.x + -Math.sin(target.angle) * line;
+  const ty = target.y + Math.cos(target.angle) * line;
+  const want = Math.atan2(ty - car.y, tx - car.x);
+  const steer = clampNumber(angleDifference(car.angle, want) * 2.4, -1, 1);
+
+  // Brake for the corner ahead, and rubber-band to the player: quicker
+  // when dropped, gentler when clear ahead, so the pack never splits.
+  // The brake only bites while the car is actually moving: a car at a
+  // standstill in front of a sharp corner must be free to pull away.
+  const bend = cornerAhead(car, 230);
+  let throttle = bend > 0.9 ? 0.5 : 1;
+  let brake = 0;
+  if (bend > 1.4 && Math.abs(car.speed) > 55) {
+    brake = 0.8;
+    throttle = 0;
+  }
+  const gap = playerTotal - carTotalProgress(car);
+  const bandedTop = car.topSpeed * (gap > 300 ? 1.04 : gap < -300 ? 0.97 : 1);
+  if (car.speed > bandedTop) throttle = 0;
+  const input = { throttle, brake, steer, drift: false };
+  stepCar(car, input, dt, events, clock);
+}
+
+// The autopilot: drives a car the way a decent rival would, at the
+// player's pace, for the staged screenshot scenes.
+function autopilotInput(car, dt, rng, clock) {
+  const look = 100 + Math.abs(car.speed) * 0.9;
+  const target = trackPointAt(car.progress + look);
+  const want = Math.atan2(target.y - car.y, target.x - car.x);
+  const steer = clampNumber(angleDifference(car.angle, want) * 2.4, -1, 1);
+  // Brake for the corner ahead only while moving: at a standstill the car
+  // must be free to pull away instead of holding itself stopped.
+  const bend = cornerAhead(car, 230);
+  let throttle = bend > 0.9 ? 0.5 : 1;
+  let brake = 0;
+  if (bend > 1.4 && Math.abs(car.speed) > 55) {
+    brake = 0.8;
+    throttle = 0;
+  }
+  if (car.speed > 200) throttle = 0;
+  return { throttle, brake, steer, drift: false };
 }

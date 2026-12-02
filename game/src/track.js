@@ -1,101 +1,173 @@
-// track.js — the Sunset Apex circuit: control points, a smooth closed loop,
-// and every query the cars and the renderer need (nearest point, progress, curvature).
-'use strict';
+// Sunset Apex GP — the Sunset Apex circuit.
+//
+// The track is a closed loop built from fourteen control points joined by a
+// Catmull-Rom spline, sampled densely so the game can ask, for any car, how
+// far along the lap it is and how far it has strayed from the centreline.
+// The loop holds the four corners the README promises: a fast S-curve
+// across the top, a sweeping bowl down the right side, a tight hairpin on
+// the left that folds the track back on itself, and a final chicane before
+// the start straight. The start/finish line sits on the bottom straight,
+// and the four grid slots wait just behind it.
+//
+// Coordinates are world units. The asphalt is TRACK_HALF_WIDTH either side
+// of the centreline; a sand runoff ring (TRACK_RUNOFF) borders it, and
+// beyond that is grass with trees scattered by a seeded shuffle, so the
+// same seed always grows the same trees.
 
-// Control points of the circuit, in world units. The shape is the point: a long
-// start straight, a hairpin, a fast S-curve, a sweeping downhill bowl and a tight
-// final chicane back onto the straight.
-const TRACK_POINTS = [
-  [340, 560], [760, 300], [1240, 250], [1720, 300], [2120, 430],
-  [2340, 700], [2260, 1040], [2020, 1330], [1620, 1470], [1220, 1390],
-  [1030, 1140], [760, 1260], [470, 1160], [260, 860],
+const TRACK_HALF_WIDTH = 55;
+const TRACK_RUNOFF = 26;
+
+// The loop's control points, in driving order, start line first. The line
+// sits mid-way along the bottom straight, so the grid waits on a straight
+// and the final chicane feeds into it instead of sitting on top of it.
+const TRACK_CONTROL = [
+  [960, 830], [1290, 690], [1440, 420], [1350, 190], [1050, 110],
+  [750, 180], [480, 100], [230, 210], [300, 390], [540, 420],
+  [420, 600], [270, 690], [260, 860], [600, 790],
 ];
-const TRACK_HALF_WIDTH = 72;
-const TRACK_SAMPLES = 720;
 
-function catmullRomPoint(p0, p1, p2, p3, t) {
-  const t2 = t * t, t3 = t2 * t;
-  return [
-    0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
-    0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
-  ];
+// How finely each spline span is sampled (samples per span).
+const TRACK_SUBDIVISIONS = 48;
+
+// One Catmull-Rom point on the span from p1 to p2, with p0 before it and
+// p3 after it; t runs 0 at p1 to 1 at p2. The loop wraps, so every span has
+// neighbours.
+function trackSplinePoint(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t
+    + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+    + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+  const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
+    + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+    + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+  return [x, y];
 }
 
-// Sample the closed Catmull-Rom spline into a dense centreline with cumulative distance.
-function buildCentreline() {
-  const pts = [];
-  const n = TRACK_POINTS.length;
-  for (let i = 0; i < n; i++) {
-    const p0 = TRACK_POINTS[(i - 1 + n) % n];
-    const p1 = TRACK_POINTS[i];
-    const p2 = TRACK_POINTS[(i + 1) % n];
-    const p3 = TRACK_POINTS[(i + 2) % n];
-    const steps = Math.ceil(TRACK_SAMPLES / n);
-    for (let s = 0; s < steps; s++) pts.push(catmullRomPoint(p0, p1, p2, p3, s / steps));
+// The sampled centreline: one entry per sample, each with its position, the
+// direction of travel there, and the distance along the lap to reach it.
+const TRACK_SAMPLES = (function buildTrackSamples() {
+  const points = [];
+  const n = TRACK_CONTROL.length;
+  for (let i = 0; i < n; i += 1) {
+    const p0 = TRACK_CONTROL[(i - 1 + n) % n];
+    const p1 = TRACK_CONTROL[i];
+    const p2 = TRACK_CONTROL[(i + 1) % n];
+    const p3 = TRACK_CONTROL[(i + 2) % n];
+    for (let s = 0; s < TRACK_SUBDIVISIONS; s += 1) {
+      points.push(trackSplinePoint(p0, p1, p2, p3, s / TRACK_SUBDIVISIONS));
+    }
   }
-  const dist = [0];
-  for (let i = 1; i <= pts.length; i++) {
-    const a = pts[i - 1], b = pts[i % pts.length];
-    dist.push(dist[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+  const samples = [];
+  let total = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const next = points[(i + 1) % points.length];
+    const dx = next[0] - points[i][0];
+    const dy = next[1] - points[i][1];
+    samples.push({ x: points[i][0], y: points[i][1], angle: Math.atan2(dy, dx), dist: total });
+    total += Math.hypot(dx, dy);
   }
-  return { points: pts, dist, length: dist[pts.length] };
+  // The last sample's angle should point at the first one, closing the loop.
+  const last = samples[samples.length - 1];
+  const first = samples[0];
+  last.angle = Math.atan2(first.y - last.y, first.x - last.x);
+  return samples;
+}());
+
+// The lap length: the distance along the centreline back to the start.
+const TRACK_LENGTH = (function trackTotalLength() {
+  const last = TRACK_SAMPLES[TRACK_SAMPLES.length - 1];
+  const first = TRACK_SAMPLES[0];
+  return last.dist + Math.hypot(first.x - last.x, first.y - last.y);
+}());
+
+// The centreline point `dist` units past the start line, wrapping laps.
+function trackPointAt(dist) {
+  let d = dist % TRACK_LENGTH;
+  if (d < 0) d += TRACK_LENGTH;
+  let lo = 0;
+  let hi = TRACK_SAMPLES.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (TRACK_SAMPLES[mid].dist <= d) lo = mid;
+    else hi = mid - 1;
+  }
+  const a = TRACK_SAMPLES[lo];
+  const b = TRACK_SAMPLES[(lo + 1) % TRACK_SAMPLES.length];
+  const span = (b.dist - a.dist + TRACK_LENGTH) % TRACK_LENGTH || 1;
+  const f = ((d - a.dist + TRACK_LENGTH) % TRACK_LENGTH) / span;
+  const x = a.x + (b.x - a.x) * f;
+  const y = a.y + (b.y - a.y) * f;
+  let angle = a.angle + (b.angle - a.angle) * f;
+  if (angle > Math.PI) angle -= 2 * Math.PI;
+  if (angle < -Math.PI) angle += 2 * Math.PI;
+  return { x, y, angle };
 }
 
-const CENTRELINE = buildCentreline();
-const TRACK_LENGTH = CENTRELINE.length;
-const TRACK_BOUNDS = { minX: 120, minY: 120, maxX: 2480, maxY: 1600 };
-
-function trackPointAt(distance) {
-  const d = ((distance % TRACK_LENGTH) + TRACK_LENGTH) % TRACK_LENGTH;
-  const dist = CENTRELINE.dist, pts = CENTRELINE.points;
-  let lo = 0, hi = dist.length - 1;
-  while (lo < hi - 1) {
-    const mid = (lo + hi) >> 1;
-    if (dist[mid] <= d) lo = mid; else hi = mid;
-  }
-  const segLen = dist[lo + 1] - dist[lo] || 1;
-  const t = (d - dist[lo]) / segLen;
-  const a = pts[lo], b = pts[(lo + 1) % pts.length];
-  const x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
-  return { x, y, angle: Math.atan2(b[1] - a[1], b[0] - a[0]), index: lo };
-}
-
-// Nearest centreline sample to (x, y), searching a window around a hint index so
-// the query stays cheap and never jumps across the loop. Returns {index, dist, along}.
-function nearestTrackPoint(x, y, hintIndex) {
-  const pts = CENTRELINE.points, dist = CENTRELINE.dist;
-  const W = 26;
-  let best = -1, bestD2 = Infinity;
-  for (let k = -W; k <= W; k++) {
-    const i = (((hintIndex + k) % pts.length) + pts.length) % pts.length;
-    const dx = pts[i][0] - x, dy = pts[i][1] - y, d2 = dx * dx + dy * dy;
+// The sample nearest (x, y), searching a window around `hint` first and
+// the whole loop when the car has strayed far: returns the sample index,
+// the distance along the lap, and the signed sideways offset (positive is
+// the driver's left of the centreline).
+function trackNearest(x, y, hint) {
+  const count = TRACK_SAMPLES.length;
+  let best = -1;
+  let bestD2 = Infinity;
+  const start = ((hint % count) + count) % count;
+  const window = 60;
+  for (let k = -window; k <= window; k += 1) {
+    const i = (start + k + count) % count;
+    const dx = TRACK_SAMPLES[i].x - x;
+    const dy = TRACK_SAMPLES[i].y - y;
+    const d2 = dx * dx + dy * dy;
     if (d2 < bestD2) { bestD2 = d2; best = i; }
   }
-  // If the hint was stale (teleport / first frame), fall back to a full scan.
+  // Far from the hint — the car may have been reset or teleported — so scan all.
   if (bestD2 > 220 * 220) {
-    for (let i = 0; i < pts.length; i++) {
-      const dx = pts[i][0] - x, dy = pts[i][1] - y, d2 = dx * dx + dy * dy;
+    for (let i = 0; i < count; i += 1) {
+      const dx = TRACK_SAMPLES[i].x - x;
+      const dy = TRACK_SAMPLES[i].y - y;
+      const d2 = dx * dx + dy * dy;
       if (d2 < bestD2) { bestD2 = d2; best = i; }
     }
   }
-  return { index: best, dist: Math.sqrt(bestD2), along: dist[best] };
+  const s = TRACK_SAMPLES[best];
+  const nx = x - s.x;
+  const ny = y - s.y;
+  const lateral = -Math.sin(s.angle) * nx + Math.cos(s.angle) * ny;
+  return { index: best, dist: s.dist, lateral, angle: s.angle };
 }
 
-// How sharply the track bends at a sample (radians per unit): the AI brakes for it.
-function trackCurvatureAt(index) {
-  const pts = CENTRELINE.points, n = pts.length;
-  const a = pts[(index - 6 + n) % n], b = pts[index], c = pts[(index + 6) % n];
-  const ang1 = Math.atan2(b[1] - a[1], b[0] - a[0]);
-  const ang2 = Math.atan2(c[1] - b[1], c[0] - b[0]);
-  let d = ang2 - ang1;
-  while (d > Math.PI) d -= 2 * Math.PI;
-  while (d < -Math.PI) d += 2 * Math.PI;
-  return Math.abs(d) / 6;
+// The sampled centreline, for the minimap and the track outline.
+function trackSamples() {
+  return TRACK_SAMPLES;
 }
 
-// Signed lateral offset from the centreline at a sample: positive is left of travel.
-function lateralOffset(x, y, index) {
-  const p = trackPointAt(CENTRELINE.dist[index]);
-  const dx = x - p.x, dy = y - p.y;
-  return -Math.sin(p.angle) * dx + Math.cos(p.angle) * dy;
+// The grid: four slots in two staggered rows behind the start line, slot 0
+// on pole. Each slot sits half a car off the centreline so the cars do not
+// overlap.
+function trackGridSlot(slot) {
+  const row = slot < 2 ? -46 : -98;
+  const side = slot % 2 === 0 ? -30 : 30;
+  const at = trackPointAt(row);
+  const x = at.x + -Math.sin(at.angle) * side;
+  const y = at.y + Math.cos(at.angle) * side;
+  return { x, y, angle: at.angle };
+}
+
+// Trees: seeded scatter over the world, kept clear of the asphalt and the
+// runoff so none grows on the road. The same seed always grows the same
+// trees, so a screenshot seed replays the same circuit.
+function trackTrees(seed) {
+  const rand = makeRng(seed);
+  const trees = [];
+  let guard = 0;
+  while (trees.length < 90 && guard < 3000) {
+    guard += 1;
+    const x = 60 + rand() * 1560;
+    const y = 40 + rand() * 900;
+    const near = trackNearest(x, y, 0);
+    if (Math.abs(near.lateral) < TRACK_HALF_WIDTH + TRACK_RUNOFF + 34) continue;
+    trees.push({ x, y, r: 11 + rand() * 11, tone: rand() });
+  }
+  return trees;
 }

@@ -1,128 +1,220 @@
-// physics.js — arcade car physics: throttle, braking, speed-sensitive steering,
-// off-track grip loss, wall scrapes and drift. One step per car per frame.
-'use strict';
+// Sunset Apex GP — car physics and the race clock.
+//
+// One arcade car model serves the player and the three rivals: a forward
+// speed with engine, brake and drag, a velocity vector whose sideways part
+// the tyres scrub away (slowly while drifting, so the tail steps out), and
+// steering that bites harder the faster the car goes until the tyres give
+// up at the top end. Off the asphalt the car drags through the grass; past
+// the sand runoff it meets the wall, which shoves it back, throws sparks
+// and costs speed. Laps are counted where the car crosses the start line
+// moving forwards, and every crossing reports its lap time.
 
-const CAR_LENGTH = 46, CAR_WIDTH = 24;
-const TOP_SPEED = 520;          // world units per second at full throttle
-const KMH_SCALE = 0.46;         // display scale: top speed reads about 239 km/h
-const ENGINE_ACCEL = 400;
-const BRAKE_DECEL = 780;
-const REVERSE_MAX = 130;
-
-function makeCar(spec) {
-  return {
-    name: spec.name, color: spec.color, accent: spec.accent, number: spec.number,
-    isPlayer: !!spec.isPlayer, topSpeed: spec.topSpeed || TOP_SPEED,
-    accel: spec.accel || ENGINE_ACCEL, cornering: spec.cornering || 1,
-    x: 0, y: 0, angle: 0, vx: 0, vy: 0,
-    trackIndex: 0, along: 0, lap: 0, totalProgress: 0, lastAlong: 0,
-    offTrack: false, drifting: false, scraping: false, finished: false,
-    finishTime: 0, lapStart: 0, lapTimes: [], bestLap: 0,
-    speedKmh: 0, sparkTimer: 0, dustTimer: 0,
+// A small seeded generator (mulberry32): the same seed always deals the
+// same numbers, so a screenshot seed replays the same race.
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return function rng() {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function carSpeed(car) { return Math.hypot(car.vx, car.vy); }
-
-// Place a car on the grid behind the start line, staggered two abreast.
-function placeOnGrid(car, slot) {
-  const p = trackPointAt(0);
-  const row = Math.floor(slot / 2), side = slot % 2 === 0 ? -1 : 1;
-  const back = 46 + row * 62, lat = side * 36;
-  const nx = -Math.sin(p.angle), ny = Math.cos(p.angle);
-  car.x = p.x - Math.cos(p.angle) * back + nx * lat;
-  car.y = p.y - Math.sin(p.angle) * back + ny * lat;
-  car.angle = p.angle;
-  car.vx = 0; car.vy = 0;
-  car.trackIndex = 0; car.along = 0; car.lap = 0; car.totalProgress = 0; car.lastAlong = 0;
-  car.finished = false; car.finishTime = 0; car.lapTimes = []; car.bestLap = 0; car.lapStart = 0;
+// Keep a number inside its bounds.
+function clampNumber(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-// One physics step. input: {throttle 0..1, brake 0..1, steer -1..1, handbrake bool}.
-function stepCar(car, input, dt, effects) {
-  const speed = carSpeed(car);
-  const forwardX = Math.cos(car.angle), forwardY = Math.sin(car.angle);
-  const forwardSpeed = car.vx * forwardX + car.vy * forwardY;
+// The shortest signed turn from angle `from` to angle `to`, in radians.
+function angleDifference(from, to) {
+  let d = to - from;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
 
-  // --- longitudinal forces ---
-  let accel = 0;
-  if (input.throttle > 0) accel += car.accel * input.throttle * (1 - Math.max(0, forwardSpeed) / car.topSpeed);
-  if (input.brake > 0) {
-    if (forwardSpeed > 12) accel -= BRAKE_DECEL * input.brake;
-    else accel -= car.accel * 0.55 * input.brake; // reverse
+// A race time in seconds as "M:SS.mmm"; "--:--.---" before any lap is set.
+function formatRaceTime(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '--:--.---';
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds - minutes * 60;
+  const whole = Math.floor(rest);
+  const millis = Math.floor((rest - whole) * 1000);
+  return minutes + ':' + String(whole).padStart(2, '0') + '.' + String(millis).padStart(3, '0');
+}
+
+// How fast the speedometer reads: world units into kilometres per hour.
+const SPEED_DISPLAY = 1.13;
+
+// A car. `spec` carries its identity and its handling: top speed, how
+// hard it accelerates, and how much sideways grip its tyres keep.
+function createCar(spec) {
+  return {
+    name: spec.name,
+    number: spec.number,
+    color: spec.color,
+    dark: spec.dark,
+    isPlayer: !!spec.isPlayer,
+    topSpeed: spec.topSpeed,
+    accel: spec.accel,
+    grip: spec.grip,
+    x: spec.x,
+    y: spec.y,
+    angle: spec.angle,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    lap: 1,
+    progress: 0,
+    hintIndex: 0,
+    lateral: 0,
+    lapStart: 0,
+    lastLap: null,
+    bestLap: null,
+    finished: false,
+    finishTime: null,
+    offTrack: false,
+    wallCooldown: 0,
+    driftHeld: false,
+    // The first crossing of the start line is the race start, not a lap:
+    // laps only count once the car has been past the line and round to
+    // mid-lap, which arms the line for the next crossing.
+    armed: false,
+    passedStart: false,
+  };
+}
+
+// The car's total race distance: laps completed times the lap length, plus
+// how far along the current lap it is. Positions are ranked on this.
+function carTotalProgress(car) {
+  return (car.lap - 1) * TRACK_LENGTH + car.progress;
+}
+
+// One fixed step of the car. `input` is { throttle 0..1, brake 0..1,
+// steer -1..1, drift true/false }; `events` collects what the step did
+// that the renderer should show (sparks, dust, skid marks, lap lines);
+// `clock` is the race clock in seconds, for lap times.
+function stepCar(car, input, dt, events, clock) {
+  const near = trackNearest(car.x, car.y, car.hintIndex);
+  car.hintIndex = near.index;
+  car.lateral = near.lateral;
+
+  // Lap counting: crossing the start line forwards wraps the progress from
+  // near the lap length back to near zero; crossing it backwards undoes one.
+  // The grid sits behind the line, so the first wrap is the race start:
+  // it only counts once the car has been past the line and round to
+  // mid-lap, which arms the line for the next crossing.
+  const prev = car.progress;
+  car.progress = near.dist;
+  if (car.progress < TRACK_LENGTH * 0.25) car.passedStart = true;
+  if (car.passedStart && car.progress > TRACK_LENGTH * 0.5) car.armed = true;
+  if (prev > TRACK_LENGTH * 0.75 && car.progress < TRACK_LENGTH * 0.25 && car.armed) {
+    car.armed = false;
+    car.passedStart = false;
+    const lapTime = clock - car.lapStart;
+    car.lastLap = lapTime;
+    if (car.bestLap === null || lapTime < car.bestLap) car.bestLap = lapTime;
+    car.lap += 1;
+    car.lapStart = clock;
+    events.push({ type: 'lap', car, time: lapTime });
+  } else if (prev < TRACK_LENGTH * 0.25 && car.progress > TRACK_LENGTH * 0.75 && car.lap > 1) {
+    car.lap -= 1;
+    car.lapStart = clock;
   }
-  // Rolling drag, stronger off-track.
-  const drag = car.offTrack ? 0.55 : 0.12;
-  accel -= forwardSpeed * drag * 0.12;
-  let newForward = forwardSpeed + accel * dt;
-  if (newForward > car.topSpeed) newForward = car.topSpeed;
-  if (newForward < -REVERSE_MAX) newForward = -REVERSE_MAX;
 
-  // --- steering: turn rate falls as speed rises, rises with the car's cornering ---
-  // A slow car can still turn its wheels: keep a floor on authority so a car
-  // that has spun or stopped against a wall can always steer itself back out.
-  const speedFactor = Math.min(1, Math.max(0.25, Math.abs(newForward) / 240));
-  const steerAuthority = (1.15 + 1.75 * (1 - speedFactor)) * car.cornering;
-  const direction = newForward >= 0 ? 1 : -1;
-  car.angle += input.steer * steerAuthority * speedFactor * direction * dt;
+  const fwdX = Math.cos(car.angle);
+  const fwdY = Math.sin(car.angle);
+  let forward = car.vx * fwdX + car.vy * fwdY;
+  const offAsphalt = Math.abs(car.lateral) > TRACK_HALF_WIDTH;
+  const pastRunoff = Math.abs(car.lateral) > TRACK_HALF_WIDTH + TRACK_RUNOFF;
+  car.offTrack = offAsphalt;
 
-  // --- drift: hard steering at speed breaks rear grip, the car slides sideways ---
-  const wantDrift = (input.handbrake || Math.abs(input.steer) > 0.85) && speed > 300 && !car.offTrack;
-  car.drifting = wantDrift;
-  if (wantDrift) car.angle += input.steer * 0.55 * dt; // extra rotation while sliding
+  // Engine, brake and reverse. The brake bites harder than the engine
+  // pulls, and it never drives the car backwards on its own: reversing
+  // needs an explicit reverse input while the car is nearly stopped, so a
+  // driver braking for a corner cannot end up backing into a spin.
+  if (input.throttle > 0) forward += car.accel * input.throttle * dt;
+  if (input.brake > 0) {
+    if (forward > 0.5) {
+      forward -= 260 * input.brake * dt;
+      if (forward < 0) forward = input.reverse ? forward : 0;
+    } else if (input.reverse) {
+      forward -= 60 * input.brake * dt;
+    } else if (forward < 0) {
+      forward += 260 * input.brake * dt;
+      if (forward > 0) forward = 0;
+    }
+  }
+  if (forward < -30) forward = -30;
+  // Drag: light on the road, heavy in the grass, brutal in the sand.
+  let drag = 0.10 + Math.abs(forward) * 0.00045;
+  if (offAsphalt) drag += 1.15;
+  if (pastRunoff) drag += 2.4;
+  forward -= forward * drag * dt;
+  if (forward > car.topSpeed) forward = car.topSpeed;
 
-  // --- rebuild velocity: forward along the new heading, lateral decays by grip ---
-  const newForwardX = Math.cos(car.angle), newForwardY = Math.sin(car.angle);
-  let lateral = -car.vx * newForwardY + car.vy * newForwardX;
-  const grip = car.offTrack ? 3.2 : wantDrift ? 2.1 : 9.0;
-  lateral *= Math.exp(-grip * dt);
-  car.vx = newForwardX * newForward + -newForwardY * lateral;
-  car.vy = newForwardY * newForward + newForwardX * lateral;
+  // Steering: the wheel turns the car, and the faster it goes the more the
+  // tyres wash out at the top end. Drifting swings the tail round further.
+  // The bite never falls to nothing at a crawl, or a car nosed into a wall
+  // could never turn itself away.
+  const speedFactor = clampNumber(Math.abs(forward) / 60, 0.25, 1)
+    * (1 - (Math.abs(forward) / car.topSpeed) * 0.45);
+  const yaw = input.steer * 2.6 * speedFactor * (input.drift ? 1.55 : 1)
+    * (forward >= 0 ? 1 : -1);
+  car.angle += yaw * dt;
+  if (car.angle > Math.PI) car.angle -= 2 * Math.PI;
+  if (car.angle < -Math.PI) car.angle += 2 * Math.PI;
+
+  // The velocity follows the nose, but the sideways part survives a while:
+  // full grip scrubs it almost at once, drifting lets it slide.
+  const nx = Math.cos(car.angle);
+  const ny = Math.sin(car.angle);
+  const keep = Math.exp(-(input.drift ? 2.0 : 9.0) * dt);
+  let latX = car.vx - nx * (car.vx * nx + car.vy * ny);
+  let latY = car.vy - ny * (car.vx * nx + car.vy * ny);
+  latX *= keep;
+  latY *= keep;
+  car.vx = nx * forward + latX;
+  car.vy = ny * forward + latY;
+  car.speed = forward;
   car.x += car.vx * dt;
   car.y += car.vy * dt;
+  car.driftHeld = !!input.drift;
 
-  // --- track position: nearest centreline sample, wall and runoff ---
-  const near = nearestTrackPoint(car.x, car.y, car.trackIndex);
-  car.trackIndex = near.index;
-  car.along = near.along;
-  car.offTrack = near.dist > TRACK_HALF_WIDTH;
-  const lat = lateralOffset(car.x, car.y, near.index);
-  const wallDist = TRACK_HALF_WIDTH + 30;
-  car.scraping = false;
-  if (Math.abs(lat) > wallDist) {
-    // Push back inside the wall, kill only the velocity driving into it, and
-    // keep the speed along the wall: a scrape slows you, it never parks you.
-    const p = trackPointAt(near.along);
-    const nx = -Math.sin(p.angle), ny = Math.cos(p.angle);
-    const over = Math.abs(lat) - wallDist;
-    const sign = lat > 0 ? 1 : -1;
-    car.x -= nx * sign * over;
-    car.y -= ny * sign * over;
-    const intoWall = (car.vx * nx + car.vy * ny) * sign;
-    if (intoWall > 0) {
-      car.vx -= nx * sign * intoWall * 1.25;
-      car.vy -= ny * sign * intoWall * 1.25;
-    }
-    car.vx *= Math.exp(-0.4 * dt); car.vy *= Math.exp(-0.4 * dt); // scrape friction
-    car.scraping = true;
-    if (effects && car.sparkTimer <= 0) {
-      effects.sparks(car.x + nx * sign * 20, car.y + ny * sign * 20, car.angle);
-      car.sparkTimer = 0.12;
+  // Drifting at speed leaves rubber and kicks up dust at the rear wheels.
+  if (input.drift && Math.abs(forward) > 60) {
+    const rx = car.x - nx * 14;
+    const ry = car.y - ny * 14;
+    events.push({ type: 'skid', x: rx, y: ry, angle: car.angle });
+    if (Math.abs(car.lateral) > TRACK_HALF_WIDTH - 6) {
+      events.push({ type: 'dust', x: rx, y: ry });
     }
   }
-  if (car.offTrack && effects && car.dustTimer <= 0 && speed > 120) {
-    effects.dust(car.x, car.y);
-    car.dustTimer = 0.09;
-  }
-  car.sparkTimer -= dt; car.dustTimer -= dt;
-  if (car.offTrack && speed > 190) { // grass and gravel eat speed
-    car.vx *= Math.exp(-0.9 * dt); car.vy *= Math.exp(-0.9 * dt);
+  if (offAsphalt && Math.abs(forward) > 40) {
+    events.push({ type: 'dust', x: car.x, y: car.y });
   }
 
-  // --- lap progress: wrap detection across the start line ---
-  if (car.lastAlong > TRACK_LENGTH * 0.75 && car.along < TRACK_LENGTH * 0.25) car.lap += 1;
-  else if (car.lastAlong < TRACK_LENGTH * 0.25 && car.along > TRACK_LENGTH * 0.75) car.lap -= 1;
-  car.lastAlong = car.along;
-  car.totalProgress = car.lap * TRACK_LENGTH + car.along;
-  car.speedKmh = Math.round(carSpeed(car) * KMH_SCALE);
+  // The wall: past the sand, shove the car back onto the runoff edge,
+  // kill the outward speed, throw sparks and charge a speed penalty.
+  if (car.wallCooldown > 0) car.wallCooldown -= dt;
+  if (pastRunoff && car.wallCooldown <= 0) {
+    const edge = trackPointAt(near.dist);
+    const side = car.lateral > 0 ? 1 : -1;
+    const limit = TRACK_HALF_WIDTH + TRACK_RUNOFF - 4;
+    car.x = edge.x + -Math.sin(edge.angle) * side * limit;
+    car.y = edge.y + Math.cos(edge.angle) * side * limit;
+    const outX = -Math.sin(edge.angle) * side;
+    const outY = Math.cos(edge.angle) * side;
+    const outward = car.vx * outX + car.vy * outY;
+    if (outward > 0) {
+      car.vx -= outX * outward;
+      car.vy -= outY * outward;
+    }
+    car.vx *= 0.82;
+    car.vy *= 0.82;
+    car.wallCooldown = 0.4;
+    events.push({ type: 'spark', x: car.x, y: car.y });
+  }
 }
